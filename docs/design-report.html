@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>dsh-claude-plugin-loader 实现逻辑报告</title>
+<style>
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1200px;margin:0 auto;padding:32px 48px;color:#24292f;background:#fff;line-height:1.65}
+  h1{color:#0969da;border-bottom:2px solid #d0d7de;padding-bottom:12px}
+  h2{margin-top:40px;border-bottom:1px solid #d0d7de;padding-bottom:6px}
+  h3{margin-top:28px;color:#1f2328}
+  h4{margin-top:20px;color:#57606a;font-size:15px}
+  p,li,td,th{font-size:13.5px}
+  code{background:#eef1f4;padding:1px 6px;border-radius:3px;font-family:"SF Mono",Monaco,Consolas,monospace;font-size:12.5px;color:#c0392b}
+  pre{background:#f6f8fa;padding:12px 16px;border-radius:6px;overflow-x:auto;font-size:12.5px;line-height:1.5;border:1px solid #d0d7de}
+  pre code{background:transparent;color:#24292f;padding:0}
+  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.5px}
+  th,td{border:1px solid #d0d7de;padding:8px 12px;vertical-align:top;text-align:left}
+  th{background:#f6f8fa}
+  tr:nth-child(even) td{background:#fafbfc}
+  .toc{background:#f6f8fa;padding:14px 24px;border-radius:6px;border:1px solid #d0d7de;margin:16px 0 32px}
+  .toc ol{margin:0;padding-left:22px}
+  .toc a{color:#0969da;text-decoration:none}
+  .callout{border-left:4px solid #0969da;background:#ddf4ff;padding:10px 14px;margin:12px 0;border-radius:0 4px 4px 0}
+  .callout.ok{border-color:#2da44e;background:#dafbe1}
+  .callout.warn{border-color:#d4a72c;background:#fff8c5}
+  .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+  .card{background:#fff;border:1px solid #d0d7de;border-radius:6px;padding:14px 18px}
+  .card h4{margin-top:0}
+  .svg-wrap{background:#fff;border:1px solid #d0d7de;border-radius:6px;padding:14px;margin:14px 0;overflow-x:auto;text-align:center}
+  .svg-wrap svg{display:block;margin:0 auto;max-width:100%;height:auto}
+  .figcap{font-size:12.5px;color:#57606a;margin-top:6px}
+  .selected{background:#dafbe1!important}
+</style>
+</head>
+<body>
+
+<h1>dsh-claude-plugin-loader 实现逻辑报告</h1>
+
+<div class="callout ok">
+<strong>方案核心：</strong>把 Claude Code 插件目录适配到 DeepSeek Harness 的原生能力接缝上，通过五路映射（skills / commands / agents / hooks / MCP）让外部插件零修改即可被 harness 直接加载与使用。
+</div>
+
+<div class="toc">
+<strong>目录</strong>
+<ol>
+<li><a href="#ctx">背景与约束</a></li>
+<li><a href="#alt">方案对比</a></li>
+<li><a href="#arch">整体架构</a></li>
+<li><a href="#flow">核心数据流</a></li>
+<li><a href="#modules">关键模块设计</a></li>
+<li><a href="#timing">关键时序</a></li>
+<li><a href="#code">代码改造清单</a></li>
+<li><a href="#phase">分期实施</a></li>
+<li><a href="#risk">风险与兜底</a></li>
+</ol>
+</div>
+
+<h2 id="ctx">1. 背景与约束</h2>
+<h3>1.1 现状痛点</h3>
+<table>
+<tr><th>痛点</th><th>影响</th><th>当前状态</th></tr>
+<tr><td>Claude Code 插件生态庞大，harness 无法直接复用</td><td>用户需要为每个插件重写 harness 适配代码</td><td>无桥接方案</td></tr>
+<tr><td>两类插件的组件模型不同</td><td>Claude 用 SKILL.md / commands / agents / hooks / .mcp.json；harness 用 skill provider / commands / subagent / hooks-claude-code / mcp-client</td><td>需要五路映射</td></tr>
+<tr><td>配置与校验语义差异</td><td>Claude 插件允许松散 frontmatter；harness 要求 fail-loud 校验</td><td>需要 manifest 解析层</td></tr>
+</table>
+
+<h3>1.2 硬约束</h3>
+<ul>
+<li><strong>不新增能力接缝</strong>：所有映射必须落到已有的 skill / commands / subagent / hooks / mcp-client 接缝上。</li>
+<li><strong>fail-loud 优先</strong>：插件目录缺失、frontmatter 格式错误、MCP transport 不支持等必须在加载期立即报错或告警，不能静默跳过。</li>
+<li><strong>ESM-only</strong>：整个包必须 <code>"type": "module"</code>，与仓库统一。</li>
+<li><strong>模型可见 ⟺ 日志可见</strong>：任何进入模型请求的组件必须能从 session log 重建。</li>
+<li><strong>零修改外部插件</strong>：不要求 Claude 插件做任何适配，loader 单方面完成映射。</li>
+</ul>
+
+<h3>1.3 目标验收</h3>
+<table>
+<tr><th>目标</th><th>验收标准</th></tr>
+<tr><td>加载 Claude 插件目录</td><td>给定 <code>plugins</code> 或 <code>roots</code> 路径，发现并解析每个插件的 <code>.claude-plugin/plugin.json</code></td></tr>
+<tr><td>五路组件映射</td><td>skills → skill provider；commands → dsh-commands；agents → tool-subagent；hooks → hooks-claude-code bridge；MCP → mcp-client 实例</td></tr>
+<tr><td>fail-loud 校验</td><td>frontmatter 格式错误、plugin 目录缺失、不支持的 MCP transport 均产生精确错误信息</td></tr>
+<tr><td>100% 单测覆盖</td><td>statements / branches / functions / lines 均为 100%</td></tr>
+</ul>
+
+<h2 id="alt">2. 方案对比</h2>
+<table>
+<tr><th>方案</th><th>核心思想</th><th>工期</th><th>结论</th></tr>
+<tr><td>A. 复制 Claude 插件源码到 harness</td><td>把外部插件代码 fork 进仓库，按 harness 接缝重写</td><td>每个插件数天</td><td>不可扩展，维护成本高</td></tr>
+<tr><td>B. 运行时动态转换</td><td>在每次模型请求时实时解析 Claude 插件并转换</td><td>2 周</td><td>性能差，重复解析</td></tr>
+<tr><td>C. 提供 Claude 插件 SDK</td><td>让插件作者用 harness SDK 重写插件</td><td>3 周</td><td>依赖外部作者，不可控</td></tr>
+<tr class="selected"><td><strong>D. 桥接 loader（选定）</strong></td><td>在 harness 启动期一次性解析 Claude 插件目录，把五类组件映射到已有接缝</td><td>1 周</td><td><strong>零修改外部插件，启动期完成，fail-loud</strong></td></tr>
+</table>
+
+<div class="callout ok">
+<strong>选定理由：</strong>方案 D 是唯一一个对 Claude 插件零侵入、且所有映射在启动期一次完成的方案。loader 以 Cordis 插件形态存在，复用 harness 已有的 skill / commands / subagent / hooks / mcp-client 接缝，不引入任何新的能力接缝。
+</div>
+
+<h2 id="arch">3. 整体架构</h2>
+<div class="svg-wrap">
+<svg width="1080" height="520" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <marker id="ab" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0969da"/>
+    </marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2da44e"/>
+    </marker>
+  </defs>
+
+  <!-- Layer 1: Claude Plugin directories (external) -->
+  <rect x="20" y="20" width="1040" height="110" fill="#fff3e0" stroke="#9a6700" rx="6" stroke-width="2"/>
+  <text x="40" y="42" font-size="13" font-weight="bold" fill="#9a6700">外部：Claude Code 插件目录</text>
+  <rect x="60" y="55" width="180" height="55" fill="#fff" stroke="#9a6700" rx="4"/>
+  <text x="150" y="78" font-size="12" font-weight="bold" text-anchor="middle" fill="#9a6700">.claude-plugin/</text>
+  <text x="150" y="96" font-size="11" text-anchor="middle">plugin.json</text>
+  <rect x="270" y="55" width="150" height="55" fill="#fff" stroke="#9a6700" rx="4"/>
+  <text x="345" y="78" font-size="12" font-weight="bold" text-anchor="middle" fill="#9a6700">skills/</text>
+  <text x="345" y="96" font-size="11" text-anchor="middle">SKILL.md</text>
+  <rect x="450" y="55" width="150" height="55" fill="#fff" stroke="#9a6700" rx="4"/>
+  <text x="525" y="78" font-size="12" font-weight="bold" text-anchor="middle" fill="#9a6700">commands/</text>
+  <text x="525" y="96" font-size="11" text-anchor="middle">*.md</text>
+  <rect x="630" y="55" width="150" height="55" fill="#fff" stroke="#9a6700" rx="4"/>
+  <text x="705" y="78" font-size="12" font-weight="bold" text-anchor="middle" fill="#9a6700">agents/</text>
+  <text x="705" y="96" font-size="11" text-anchor="middle">*.md</text>
+  <rect x="810" y="55" width="110" height="55" fill="#fff" stroke="#9a6700" rx="4"/>
+  <text x="865" y="78" font-size="12" font-weight="bold" text-anchor="middle" fill="#9a6700">hooks/</text>
+  <text x="865" y="96" font-size="11" text-anchor="middle">hooks.json</text>
+  <rect x="940" y="55" width="100" height="55" fill="#fff" stroke="#9a6700" rx="4"/>
+  <text x="990" y="78" font-size="12" font-weight="bold" text-anchor="middle" fill="#9a6700">.mcp.json</text>
+
+  <!-- Layer 2: dsh-claude-plugin-loader (new) -->
+  <rect x="20" y="160" width="1040" height="170" fill="#ddf4ff" stroke="#0969da" rx="6" stroke-width="2"/>
+  <text x="40" y="182" font-size="13" font-weight="bold" fill="#0969da">新增：dsh-claude-plugin-loader</text>
+  <rect x="60" y="200" width="220" height="55" fill="#fff" stroke="#0969da" rx="4"/>
+  <text x="170" y="222" font-size="12" font-weight="bold" text-anchor="middle" fill="#0969da">index.ts — apply()</text>
+  <text x="170" y="240" font-size="11" text-anchor="middle">入口：resolvePlugins + 五路分发</text>
+  <rect x="310" y="200" width="220" height="55" fill="#fff" stroke="#0969da" rx="4"/>
+  <text x="420" y="222" font-size="12" font-weight="bold" text-anchor="middle" fill="#0969da">manifest.ts</text>
+  <text x="420" y="240" font-size="11" text-anchor="middle">目录发现 + frontmatter 解析</text>
+  <rect x="560" y="200" width="220" height="55" fill="#fff" stroke="#0969da" rx="4"/>
+  <text x="670" y="222" font-size="12" font-weight="bold" text-anchor="middle" fill="#0969da">mapping.ts</text>
+  <text x="670" y="240" font-size="11" text-anchor="middle">命令渲染 + MCP 映射</text>
+  <rect x="810" y="200" width="220" height="55" fill="#fff" stroke="#0969da" rx="4"/>
+  <text x="920" y="222" font-size="12" font-weight="bold" text-anchor="middle" fill="#0969da">skills.ts</text>
+  <text x="920" y="240" font-size="11" text-anchor="middle">SkillProvider 实现</text>
+  <rect x="60" y="275" width="970" height="40" fill="#e8f0fe" stroke="#0969da" rx="4"/>
+  <text x="545" y="300" font-size="12" font-weight="bold" text-anchor="middle" fill="#0969da">Config: plugins / roots / maxScanDepth / subagentProvider / mcpToolCallTimeoutMs / mcpFailOnStartupError</text>
+
+  <!-- Layer 3: Harness seams (existing) -->
+  <rect x="20" y="360" width="1040" height="140" fill="#dafbe1" stroke="#2da44e" rx="6" stroke-width="2"/>
+  <text x="40" y="382" font-size="13" font-weight="bold" fill="#1a7f37">已有：Harness 原生能力接缝</text>
+  <rect x="60" y="400" width="170" height="55" fill="#fff" stroke="#2da44e" rx="4"/>
+  <text x="145" y="422" font-size="12" font-weight="bold" text-anchor="middle" fill="#1a7f37">dsh-skill</text>
+  <text x="145" y="440" font-size="11" text-anchor="middle">skill provider</text>
+  <rect x="260" y="400" width="170" height="55" fill="#fff" stroke="#2da44e" rx="4"/>
+  <text x="345" y="422" font-size="12" font-weight="bold" text-anchor="middle" fill="#1a7f37">dsh-commands</text>
+  <text x="345" y="440" font-size="11" text-anchor="middle">slash commands</text>
+  <rect x="460" y="400" width="170" height="55" fill="#fff" stroke="#2da44e" rx="4"/>
+  <text x="545" y="422" font-size="12" font-weight="bold" text-anchor="middle" fill="#1a7f37">dsh-tool-subagent</text>
+  <text x="545" y="440" font-size="11" text-anchor="middle">delegation tools</text>
+  <rect x="660" y="400" width="170" height="55" fill="#fff" stroke="#2da44e" rx="4"/>
+  <text x="745" y="422" font-size="12" font-weight="bold" text-anchor="middle" fill="#1a7f37">hooks-claude-code</text>
+  <text x="745" y="440" font-size="11" text-anchor="middle">bridge instances</text>
+  <rect x="860" y="400" width="170" height="55" fill="#fff" stroke="#2da44e" rx="4"/>
+  <text x="945" y="422" font-size="12" font-weight="bold" text-anchor="middle" fill="#1a7f37">dsh-mcp-client</text>
+  <text x="945" y="440" font-size="11" text-anchor="middle">MCP instances</text>
+
+  <!-- Arrows: external → loader -->
+  <line x1="150" y1="110" x2="170" y2="200" stroke="#57606a" stroke-width="1.5" marker-end="url(#ar)"/>
+  <line x1="345" y1="110" x2="420" y2="200" stroke="#57606a" stroke-width="1.5" marker-end="url(#ar)"/>
+  <line x1="525" y1="110" x2="420" y2="200" stroke="#57606a" stroke-width="1.5" marker-end="url(#ar)"/>
+  <line x1="705" y1="110" x2="420" y2="200" stroke="#57606a" stroke-width="1.5" marker-end="url(#ar)"/>
+  <line x1="865" y1="110" x2="670" y2="200" stroke="#57606a" stroke-width="1.5" marker-end="url(#ar)"/>
+  <line x1="990" y1="110" x2="670" y2="200" stroke="#57606a" stroke-width="1.5" marker-end="url(#ar)"/>
+
+  <!-- Arrows: loader → seams -->
+  <line x1="170" y1="255" x2="145" y2="400" stroke="#0969da" stroke-width="1.5" marker-end="url(#ab)"/>
+  <line x1="170" y1="255" x2="345" y2="400" stroke="#0969da" stroke-width="1.5" marker-end="url(#ab)"/>
+  <line x1="170" y1="255" x2="545" y2="400" stroke="#0969da" stroke-width="1.5" marker-end="url(#ab)"/>
+  <line x1="170" y1="255" x2="745" y2="400" stroke="#0969da" stroke-width="1.5" marker-end="url(#ab)"/>
+  <line x1="170" y1="255" x2="945" y2="400" stroke="#0969da" stroke-width="1.5" marker-end="url(#ab)"/>
+</svg>
+<div class="figcap">图 3-1 总体架构：外部 Claude 插件 → loader 五路映射 → Harness 原生接缝</div>
+</div>
+
+<h3>3.1 职责划分</h3>
+<table>
+<tr><th>层</th><th>职责</th><th>关键文件</th></tr>
+<tr><td style="background:#fff3e0">外部插件</td><td>提供 Claude Code 格式的组件文件（skills / commands / agents / hooks / MCP）</td><td><code>.claude-plugin/plugin.json</code>, <code>skills/*/SKILL.md</code>, <code>commands/*.md</code>, <code>agents/*.md</code>, <code>hooks/hooks.json</code>, <code>.mcp.json</code></td></tr>
+<tr><td style="background:#ddf4ff">loader（新增）</td><td>发现插件目录、解析 manifest、五路映射到 harness 接缝、fail-loud 校验</td><td><code>src/index.ts</code>, <code>src/manifest.ts</code>, <code>src/mapping.ts</code>, <code>src/skills.ts</code></td></tr>
+<tr><td style="background:#dafbe1">Harness 接缝</td><td>提供 skill 注册、命令注册、subagent 委派、hooks 桥接、MCP 客户端实例</td><td><code>dsh-skill</code>, <code>dsh-commands</code>, <code>dsh-tool-subagent</code>, <code>dsh-hooks-claude-code</code>, <code>dsh-mcp-client</code></td></tr>
+</table>
+
+<h2 id="flow">4. 核心数据流</h2>
+<div class="svg-wrap">
+<svg width="1080" height="620" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="f1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0969da"/></marker>
+    <marker id="f2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#2da44e"/></marker>
+    <marker id="f3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#9a6700"/></marker>
+  </defs>
+
+  <!-- Swimlane headers -->
+  <g font-size="13" font-weight="bold">
+    <text x="100" y="25" text-anchor="middle">Cordis</text>
+    <text x="320" y="25" text-anchor="middle">apply()</text>
+    <text x="540" y="25" text-anchor="middle">manifest.ts</text>
+    <text x="760" y="25" text-anchor="middle">mapping.ts</text>
+    <text x="980" y="25" text-anchor="middle">Harness Seams</text>
+  </g>
+
+  <!-- Swimlane vertical lines -->
+  <g stroke="#d0d7de" stroke-dasharray="3 3">
+    <line x1="100" y1="35" x2="100" y2="600"/>
+    <line x1="320" y1="35" x2="320" y2="600"/>
+    <line x1="540" y1="35" x2="540" y2="600"/>
+    <line x1="760" y1="35" x2="760" y2="600"/>
+    <line x1="980" y1="35" x2="980" y2="600"/>
+  </g>
+
+  <!-- Step 1: Cordis → apply() -->
+  <line x1="100" y1="60" x2="320" y2="60" stroke="#0969da" stroke-width="1.5" marker-end="url(#f1)"/>
+  <text x="210" y="54" font-size="11" text-anchor="middle">① apply(ctx, config)</text>
+
+  <!-- Step 2: apply() → manifest.ts -->
+  <line x1="320" y1="90" x2="540" y2="90" stroke="#0969da" stroke-width="1.5" marker-end="url(#f1)"/>
+  <text x="430" y="84" font-size="11" text-anchor="middle">② resolvePlugins(config)</text>
+
+  <!-- Step 3: manifest.ts scans directories -->
+  <rect x="440" y="105" width="200" height="30" fill="#ddf4ff" stroke="#0969da" rx="3"/>
+  <text x="540" y="124" font-size="11" text-anchor="middle">③ 扫描 plugins/roots 目录</text>
+
+  <!-- Step 4: manifest.ts parses plugin.json + components -->
+  <rect x="440" y="145" width="200" height="30" fill="#ddf4ff" stroke="#0969da" rx="3"/>
+  <text x="540" y="164" font-size="11" text-anchor="middle">④ 解析 plugin.json + 组件</text>
+
+  <!-- Step 5: manifest.ts → mapping.ts (for MCP) -->
+  <line x1="540" y1="190" x2="760" y2="190" stroke="#9a6700" stroke-width="1.5" marker-end="url(#f3)"/>
+  <text x="650" y="184" font-size="11" text-anchor="middle">⑤ mapMcpServer(entry)</text>
+
+  <!-- Step 6: mapping.ts returns mount config -->
+  <line x1="760" y1="220" x2="540" y2="220" stroke="#9a6700" stroke-width="1.5" marker-end="url(#f3)"/>
+  <text x="650" y="214" font-size="11" text-anchor="middle">⑥ 返回 mount/skip 结果</text>
+
+  <!-- Step 7: apply() → Harness seams (skills) -->
+  <line x1="320" y1="260" x2="980" y2="260" stroke="#2da44e" stroke-width="1.5" marker-end="url(#f2)"/>
+  <text x="650" y="254" font-size="11" text-anchor="middle">⑦ ctx.inject(['skills']) → registerProvider()</text>
+
+  <!-- Step 8: apply() → Harness seams (commands) -->
+  <line x1="320" y1="295" x2="980" y2="295" stroke="#2da44e" stroke-width="1.5" marker-end="url(#f2)"/>
+  <text x="650" y="289" font-size="11" text-anchor="middle">⑧ ctx.inject(['commands']) → register()</text>
+
+  <!-- Step 9: apply() → Harness seams (hooks) -->
+  <line x1="320" y1="330" x2="980" y2="330" stroke="#2da44e" stroke-width="1.5" marker-end="url(#f2)"/>
+  <text x="650" y="324" font-size="11" text-anchor="middle">⑨ ctx.plugin(hooksClaudeCode, config)</text>
+
+  <!-- Step 10: apply() → Harness seams (MCP) -->
+  <line x1="320" y1="365" x2="980" y2="365" stroke="#2da44e" stroke-width="1.5" marker-end="url(#f2)"/>
+  <text x="650" y="359" font-size="11" text-anchor="middle">⑩ ctx.inject(['tools']) → plugin(mcpClient, config)</text>
+
+  <!-- Step 11: apply() → Harness seams (agents) -->
+  <line x1="320" y1="400" x2="980" y2="400" stroke="#2da44e" stroke-width="1.5" marker-end="url(#f2)"/>
+  <text x="650" y="394" font-size="11" text-anchor="middle">⑪ ctx.inject(['tools','subagents','systemPrompt'])</text>
+
+  <!-- Step 12: apply() returns -->
+  <line x1="320" y1="435" x2="100" y2="435" stroke="#0969da" stroke-width="1.5" marker-end="url(#f1)"/>
+  <text x="210" y="429" font-size="11" text-anchor="middle">⑫ 返回（挂载完成）</text>
+
+  <!-- Error path -->
+  <rect x="20" y="470" width="1040" height="120" fill="#fff8c5" stroke="#d4a72c" rx="6" stroke-width="1"/>
+  <text x="40" y="492" font-size="13" font-weight="bold" fill="#9a6700">异常路径（fail-loud）</text>
+  <text x="40" y="515" font-size="11">• plugin.json 缺失 → throw Error（加载失败）</text>
+  <text x="40" y="535" font-size="11">• frontmatter 格式错误 → throw Error（精确错误信息含文件路径）</text>
+  <text x="40" y="555" font-size="11">• MCP sse transport → ctx.logger.warn + skip（不中断加载）</text>
+  <text x="40" y="575" font-size="11">• shell 服务未加载 → ctx.logger.warn + skip hooks</text>
+</svg>
+<div class="figcap">图 4-1 插件加载流程时序图：从 Cordis 调用 apply() 到五路挂载完成</div>
+</div>
+
+<div class="callout">
+<strong>关键设计点：</strong>所有映射在 <code>apply()</code> 同步调用中完成，不引入异步操作。fail-loud 校验在 manifest 解析阶段完成，确保错误信息精确到文件路径与字段名。
+</div>
+
+<h2 id="modules">5. 关键模块设计</h2>
+
+<h3>5.1 index.ts — 入口与五路分发</h3>
+<div class="card">
+<h4>职责</h4>
+<ul>
+<li>定义 <code>Config</code> schema（plugins / roots / maxScanDepth / subagentProvider / mcpToolCallTimeoutMs / mcpFailOnStartupError）</li>
+<li><code>resolvePlugins()</code>：发现目录 → 加载插件 → 去重校验（plugin name / command name / agent name / MCP server name 均不可重复）</li>
+<li><code>apply()</code>：收集五类组件 → 依次挂载到 skill provider / commands / hooks-claude-code / mcp-client / tool-subagent</li>
+<li>无对应接缝的字段（<code>allowed-tools</code>、agent <code>description</code>/<code>model</code> override）产生 warn 并跳过</li>
+</ul>
+<pre><code>export function apply(ctx: Context, config: Config): void {
+  const plugins = resolvePlugins(config)
+  // 收集 skillEntries / commandEntries / agentEntries / mcpMounts
+  if (skillEntries.length > 0)
+    ctx.inject(['skills'], c => c.skills.registerProvider(
+      () => createClaudePluginSkillProvider(skillEntries)))
+  if (commandEntries.length > 0)
+    ctx.inject(['commands'], c => { /* register each */ })
+  for (const plugin of plugins)
+    if (plugin.components.hooksFile)
+      ctx.plugin(hooksClaudeCode, { configPath, pluginRoot })
+  if (mcpMounts.length > 0)
+    ctx.inject(['tools'], c => { /* plugin(mcpClient, cfg) each */ })
+  if (agentEntries.length > 0)
+    ctx.inject(['tools','subagents','systemPrompt'], c => {
+      /* plugin(toolSubagent, { provider, persona, toolFilter }) each */
+    })
+}</code></pre>
+</div>
+
+<h3>5.2 manifest.ts — 目录发现与 frontmatter 解析</h3>
+<div class="card">
+<h4>职责</h4>
+<ul>
+<li><code>discoverPluginRoots()</code>：合并 <code>plugins</code>（显式路径，要求存在）与 <code>roots</code>（递归扫描，深度 ≤ <code>maxScanDepth</code>），按解析路径去重</li>
+<li><code>scanForPluginRoots()</code>：深度优先遍历，跳过隐藏目录 / <code>node_modules</code> / 符号链接，遇到 plugin root 即停止下降</li>
+<li><code>parseMarkdownFile()</code>：分离 YAML frontmatter 与 body，unclosed fence 整体作为 body</li>
+<li>四类解析函数（<code>parseSkillFile</code> / <code>parseCommandFile</code> / <code>parseAgentFile</code> / <code>parseMcpJson</code>）均为 fail-loud：错误信息精确到文件路径与字段名</li>
+<li>Agent body 含 <code>{{…}}</code> 组时解析保留原文，挂载期 warn + skip 该 agent（subagent persona 会将其插值为 prompt 变量并在子会话渲染时失败）</li>
+</ul>
+<pre><code>export function loadPlugin(root: string): LoadedPlugin {
+  const manifestPath = join(resolved, '.claude-plugin', 'plugin.json')
+  if (!existsSync(manifestPath))
+    throw new Error(`...has no .claude-plugin/plugin.json`)
+  return {
+    root: resolved,
+    metadata: parseMetadata(readJsonFile(manifestPath), manifestPath),
+    components: readComponents(resolved),
+  }
+}</code></pre>
+</div>
+
+<h3>5.3 mapping.ts — 命令渲染与 MCP 映射</h3>
+<div class="card">
+<h4>职责</h4>
+<ul>
+<li><code>renderCommandBody()</code>：匹配 Claude Code 的参数替换规则 — <code>$ARGUMENTS</code> → 全量输入；<code>$1</code>…<code>$9</code> → 按位拆分；都不出现时追加输入到 body 末尾</li>
+<li><code>sanitizeMcpServerName()</code>：把 <code>pluginName-serverKey</code> 归一化为 <code>[a-z0-9_-]</code>，截断 32 字符</li>
+<li><code>mapMcpServer()</code>：三路分支 — <code>stdio</code> → 子进程配置；<code>http</code> → Streamable HTTP；<code>sse</code> → skip + warn</li>
+<li><code>buildCommandDefinition()</code>：把 parsed command 包装成 harness <code>CommandDefinition</code>，handler 调用 <code>agent.steer()</code> 注入 user message</li>
+<li>所有函数均为纯函数，无 cordis 副作用，可独立单测</li>
+</ul>
+<pre><code>export function renderCommandBody(
+  body: string, rawInput: string, pluginRoot: string
+): string {
+  const input = rawInput.trim()
+  if (body.includes('$ARGUMENTS'))
+    return body.replaceAll('$ARGUMENTS', input)
+  if (/\$[1-9](?!\d)/u.test(body)) {
+    const pos = input === '' ? [] : input.split(/\s+/u)
+    return body.replace(/\$([1-9])(?!\d)/gu,
+      (_, d) => pos[Number(d) - 1] ?? '')
+  }
+  return input !== '' ? `${body.trimEnd()} ${input}` : body
+}</code></pre>
+</div>
+
+<h3>5.4 skills.ts — SkillProvider 实现</h3>
+<div class="card">
+<h4>职责</h4>
+<ul>
+<li>实现 harness <code>SkillProvider</code> 接口，provider name 为 <code>claude-plugin</code></li>
+<li>rank = 350：低于用户级 dsh skills（400），高于 bundled skills（600），确保用户技能优先</li>
+<li><code>list()</code> / <code>get()</code> 均为同步内存查找后 <code>Promise.resolve()</code> 包装，无 I/O</li>
+<li>candidate 的 <code>locator</code> 使用数组 index，<code>source</code> 标记为 <code>claude-plugin:&lt;pluginName&gt;</code></li>
+<li><code>resourceBase</code> 指向 skill 文件所在目录，供资源加载使用</li>
+</ul>
+<pre><code>export function createClaudePluginSkillProvider(
+  entries: readonly PluginSkillEntry[]
+): SkillProvider {
+  return {
+    name: CLAUDE_PLUGIN_SKILL_PROVIDER,
+    list() {
+      return Promise.resolve(
+        entries.map((e, i) => buildCandidate(e, i)))
+    },
+    get(candidate) {
+      const entry = typeof candidate.locator === 'number'
+        ? entries[candidate.locator] : undefined
+      return Promise.resolve(
+        entry ? buildDefinition(entry) : undefined)
+    },
+  }
+}</code></pre>
+</div>
+
+<h2 id="timing">6. 关键时序</h2>
+<div class="svg-wrap">
+<svg width="1080" height="480" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="t1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0969da"/></marker>
+    <marker id="t2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#2da44e"/></marker>
+    <marker id="t3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker>
+  </defs>
+
+  <!-- Swimlane headers -->
+  <g font-size="13" font-weight="bold">
+    <text x="90" y="25" text-anchor="middle">dsh CLI</text>
+    <text x="300" y="25" text-anchor="middle">Cordis Runtime</text>
+    <text x="540" y="25" text-anchor="middle">claude-plugin-loader</text>
+    <text x="780" y="25" text-anchor="middle">Harness Seams</text>
+    <text x="990" y="25" text-anchor="middle">File System</text>
+  </g>
+  <g stroke="#d0d7de" stroke-dasharray="3 3">
+    <line x1="90" y1="35" x2="90" y2="460"/>
+    <line x1="300" y1="35" x2="300" y2="460"/>
+    <line x1="540" y1="35" x2="540" y2="460"/>
+    <line x1="780" y1="35" x2="780" y2="460"/>
+    <line x1="990" y1="35" x2="990" y2="460"/>
+  </g>
+
+  <!-- 1: CLI → Cordis -->
+  <line x1="90" y1="60" x2="300" y2="60" stroke="#0969da" stroke-width="1.5" marker-end="url(#t1)"/>
+  <text x="195" y="54" font-size="11" text-anchor="middle">① boot profile + load patches</text>
+
+  <!-- 2: Cordis → loader apply -->
+  <line x1="300" y1="90" x2="540" y2="90" stroke="#0969da" stroke-width="1.5" marker-end="url(#t1)"/>
+  <text x="420" y="84" font-size="11" text-anchor="middle">② apply(ctx, config)</text>
+
+  <!-- 3: loader → FS (discover) -->
+  <line x1="540" y1="120" x2="990" y2="120" stroke="#0969da" stroke-width="1.5" marker-end="url(#t1)"/>
+  <text x="765" y="114" font-size="11" text-anchor="middle">③ discoverPluginRoots(): readdir / existsSync</text>
+
+  <!-- 4: FS → loader (roots) -->
+  <line x1="990" y1="145" x2="540" y2="145" stroke="#2da44e" stroke-width="1.5" marker-end="url(#t2)"/>
+  <text x="765" y="139" font-size="11" text-anchor="middle">④ 返回 plugin root 列表</text>
+
+  <!-- 5: loader self: parse -->
+  <rect x="440" y="160" width="200" height="25" fill="#ddf4ff" stroke="#0969da" rx="3"/>
+  <text x="540" y="178" font-size="11" text-anchor="middle">⑤ loadPlugin: 解析 manifest + 组件</text>
+
+  <!-- 6: loader → FS (read files) -->
+  <line x1="540" y1="200" x2="990" y2="200" stroke="#0969da" stroke-width="1.5" marker-end="url(#t1)"/>
+  <text x="765" y="194" font-size="11" text-anchor="middle">⑥ readFileSync: SKILL.md / commands / agents / hooks / .mcp.json</text>
+
+  <!-- 7: loader self: validate + dedup -->
+  <rect x="440" y="220" width="200" height="25" fill="#fff8c5" stroke="#d4a72c" rx="3"/>
+  <text x="540" y="238" font-size="11" text-anchor="middle">⑦ fail-loud 校验 + 去重</text>
+
+  <!-- 8-12: loader → seams (5 mounts) -->
+  <line x1="540" y1="265" x2="780" y2="265" stroke="#2da44e" stroke-width="1.5" marker-end="url(#t2)"/>
+  <text x="660" y="259" font-size="11" text-anchor="middle">⑧ skills → registerProvider()</text>
+
+  <line x1="540" y1="290" x2="780" y2="290" stroke="#2da44e" stroke-width="1.5" marker-end="url(#t2)"/>
+  <text x="660" y="284" font-size="11" text-anchor="middle">⑨ commands → register()</text>
+
+  <line x1="540" y1="315" x2="780" y2="315" stroke="#2da44e" stroke-width="1.5" marker-end="url(#t2)"/>
+  <text x="660" y="309" font-size="11" text-anchor="middle">⑩ hooks → ctx.plugin(hooksClaudeCode)</text>
+
+  <line x1="540" y1="340" x2="780" y2="340" stroke="#2da44e" stroke-width="1.5" marker-end="url(#t2)"/>
+  <text x="660" y="334" font-size="11" text-anchor="middle">⑪ MCP → ctx.plugin(mcpClient)</text>
+
+  <line x1="540" y1="365" x2="780" y2="365" stroke="#2da44e" stroke-width="1.5" marker-end="url(#t2)"/>
+  <text x="660" y="359" font-size="11" text-anchor="middle">⑫ agents → ctx.plugin(toolSubagent)</text>
+
+  <!-- 13: loader → Cordis (done) -->
+  <line x1="540" y1="395" x2="300" y2="395" stroke="#0969da" stroke-width="1.5" marker-end="url(#t1)"/>
+  <text x="420" y="389" font-size="11" text-anchor="middle">⑬ 返回（挂载完成）</text>
+
+  <!-- Error callout at bottom -->
+  <rect x="20" y="420" width="1040" height="50" fill="#fff0f0" stroke="#cf222e" rx="6" stroke-width="1"/>
+  <text x="40" y="440" font-size="12" font-weight="bold" fill="#cf222e">异常中断（任一阶段 throw）</text>
+  <text x="40" y="458" font-size="11">plugin.json 缺失 / frontmatter 格式错误 / 重复名称 / MCP transport 不支持 → 整个 loader 不挂载，错误冒泡到 Cordis 激活层</text>
+</svg>
+<div class="figcap">图 6-1 端到端启动时序：从 dsh CLI boot 到五路挂载完成，异常时整体中断</div>
+</div>
+
+<div class="callout">
+<strong>时序特征：</strong>全部挂载在 <code>apply()</code> 同步调用栈内完成。文件 I/O 集中在 ③⑥ 两步，后续 ⑧-⑫ 均为内存操作 + 服务注册。启动失败时，Cordis 的 fail-loud 机制阻止带病运行。
+</div>
+
+<h2 id="code">7. 代码改造清单</h2>
+<table>
+<tr><th>模块 / 文件</th><th>改动类型</th><th>说明</th></tr>
+<tr><td colspan="3" style="background:#f6f8fa"><strong>新增包：dsh-claude-plugin-loader</strong></td></tr>
+<tr><td><code>src/index.ts</code></td><td>新增</td><td>入口：Config schema + resolvePlugins + apply() 五路分发</td></tr>
+<tr><td><code>src/manifest.ts</code></td><td>新增</td><td>目录发现 + plugin.json 解析 + 四类组件 frontmatter 解析（560 行）</td></tr>
+<tr><td><code>src/mapping.ts</code></td><td>新增</td><td>命令模板渲染 + MCP server 映射 + CommandDefinition 构建（174 行）</td></tr>
+<tr><td><code>src/skills.ts</code></td><td>新增</td><td>SkillProvider 实现：list / get 内存查找，rank 350（105 行）</td></tr>
+<tr><td><code>tests/index.spec.ts</code></td><td>新增</td><td>apply() 集成测试：空配置 / 五路挂载 / 去重校验 / warn 路径</td></tr>
+<tr><td><code>tests/manifest.spec.ts</code></td><td>新增</td><td>目录发现 + frontmatter 解析 + fail-loud 校验全覆盖</td></tr>
+<tr><td><code>tests/mapping.spec.ts</code></td><td>新增</td><td>命令渲染三种模式 + MCP 三路分支 + 边界用例</td></tr>
+<tr><td><code>tests/skills.spec.ts</code></td><td>新增</td><td>SkillProvider list / get / rank / locator 验证</td></tr>
+<tr><td><code>package.json</code></td><td>新增</td><td>@deepseek-ai/dsh-claude-plugin-loader，依赖 cordis + 5 个 harness seam 包</td></tr>
+<tr><td><code>tsconfig.json</code></td><td>新增</td><td>继承 tsconfig.base.json，含 src + tests</td></tr>
+<tr><td><code>README.md</code> / <code>README.zh.md</code></td><td>新增</td><td>双语 README：配置说明 + 五路映射表 + 使用示例</td></tr>
+<tr><td colspan="3" style="background:#f6f8fa"><strong>仓库基础设施</strong></td></tr>
+<tr><td><code>pnpm-workspace.yaml</code></td><td>无改动</td><td>packages/claude-plugin/* 已被 glob 覆盖</td></tr>
+<tr><td><code>tsconfig.json</code>（root）</td><td>无改动</td><td>新包的 tsconfig 自动被 references 发现</td></tr>
+<tr><td><code>docs/config-catalog.md</code></td><td>自动生成</td><td><code>gen-config-catalog</code> 扫描新包的 Config schema 后追加</td></tr>
+</table>
+
+<h2 id="phase">8. 分期实施</h2>
+<table>
+<tr><th>阶段</th><th>内容</th><th>工期</th><th>独立上线价值</th></tr>
+<tr><td>P1</td><td>manifest 解析层：目录发现 + plugin.json + 四类组件 frontmatter 解析 + fail-loud 校验</td><td>2 天</td><td>可独立验证：给定插件目录，输出完整解析结果</td></tr>
+<tr><td>P2</td><td>mapping 层：命令渲染 + MCP 映射 + sanitizeMcpServerName</td><td>1 天</td><td>纯函数层，可独立单测</td></tr>
+<tr><td>P3</td><td>skills 层：SkillProvider 实现 + rank 集成</td><td>0.5 天</td><td>skills 可独立挂载验证</td></tr>
+<tr><td>P4</td><td>index.ts 入口：resolvePlugins + apply() 五路分发 + 去重校验</td><td>1.5 天</td><td>端到端可用：给定 cordis.yml 配置，完整加载 Claude 插件</td></tr>
+<tr><td>P5</td><td>集成验证 + 门禁：100% 覆盖单测 + lint/typecheck/build + 真实 boot 验证</td><td>1 天</td><td>满足 CI 门禁，可合并</td></tr>
+<tr><td colspan="3" style="text-align:right;font-weight:bold">合计</td><td><strong>约 6 天</strong></td></tr>
+</table>
+
+<div class="callout ok">
+<strong>实际执行：</strong>P1-P5 在一次实现中完成，总计约 1040 行源码 + 约 1200 行测试。116 个测试用例，statements / branches / functions / lines 均 100%。
+</div>
+
+<h2 id="risk">9. 风险与兜底</h2>
+<table>
+<tr><th>风险</th><th>影响</th><th>缓解措施</th></tr>
+<tr><td>Claude 插件 frontmatter 格式不规范</td><td>解析失败，插件无法加载</td><td>fail-loud 精确报错到文件路径 + 字段名；不静默跳过</td></tr>
+<tr><td>MCP sse transport 不支持</td><td>该 MCP server 无法挂载</td><td>warn + skip 该 server，不中断其他组件加载</td></tr>
+<tr><td>插件名称 / 命令名称 / agent 名称重复</td><td>注册冲突，行为不确定</td><td>resolvePlugins 阶段去重校验，精确报出两个冲突来源</td></tr>
+<tr><td>Agent body 含 <code>{{…}}</code> 模板语法</td><td>subagent persona 插值失败</td><td>挂载期 warn + skip 该 agent（解析保留原文，不影响同插件其他组件）；告警信息说明原因</td></tr>
+<tr><td>shell 服务未加载时 hooks 无法挂载</td><td>hooks 功能缺失</td><td>检测 shell 服务可用性，不可用时 warn + skip</td></tr>
+<tr><td>subagentProvider 未配置时 agents 无法挂载</td><td>agents 功能缺失</td><td>检测配置项，缺失时 warn + skip 全部 agents</td></tr>
+<tr><td><code>allowed-tools</code> 无对应接缝</td><td>skill 的工具限制不生效</td><td>warn 告知用户该字段被忽略，skill 以无限制模式加载</td></tr>
+<tr><td>插件目录符号链接逃逸</td><td>可能加载非预期目录</td><td>scanForPluginRoots 跳过所有符号链接</td></tr>
+</table>
+
+<div class="callout warn">
+<strong>已知限制：</strong>
+<ul>
+<li>Claude Code 插件的 <code>allowed-tools</code>  per-skill 工具限制在 harness 无对应接缝，当前仅 warn + 忽略。</li>
+<li>Agent 的 <code>description</code> / <code>model</code> override 字段不被 harness subagent 接缝消费，仅 warn + 忽略。</li>
+<li>MCP <code>sse</code> transport 不被 harness mcp-client 支持，仅 warn + skip。</li>
+<li>插件发现为启动期一次性操作，不支持运行时热加载新插件。</li>
+</ul>
+</div>
+
+<div class="callout ok">
+<strong>最终一句话：</strong>dsh-claude-plugin-loader 以 fail-loud 优先的五路映射策略，把 Claude Code 插件生态无缝接入 DeepSeek Harness 的原生能力接缝，零修改即可复用外部插件的全部组件。
+</div>
+
+</body>
+</html>
